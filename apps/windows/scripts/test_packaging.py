@@ -264,6 +264,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             "uap3": "http://schemas.microsoft.com/appx/manifest/uap/windows10/3",
             "uap7": "http://schemas.microsoft.com/appx/manifest/uap/windows10/7",
             "uap8": "http://schemas.microsoft.com/appx/manifest/uap/windows10/8",
+            "desktop": "http://schemas.microsoft.com/appx/manifest/desktop/windows10",
             "desktop2": "http://schemas.microsoft.com/appx/manifest/desktop/windows10/2",
             "rescap": "http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities",
         }
@@ -292,6 +293,16 @@ class WindowsPackagingConfigTests(unittest.TestCase):
 
         code_page = apps[0].find("uap7:Properties/uap8:ActiveCodePage", ns)
         self.assertEqual(code_page.text, "UTF-8")
+
+        startup_ext = apps[0].find("m:Extensions/desktop:Extension[@Category='windows.startupTask']", ns)
+        self.assertIsNotNone(startup_ext)
+        self.assertEqual(startup_ext.attrib["Executable"], "CrossPaste.exe")
+        self.assertEqual(startup_ext.attrib["EntryPoint"], "Windows.FullTrustApplication")
+        startup_task = startup_ext.find("desktop:StartupTask", ns)
+        self.assertIsNotNone(startup_task)
+        self.assertEqual(startup_task.attrib["TaskId"], "CrossPasteStartupTask")
+        self.assertEqual(startup_task.attrib["Enabled"], "false")
+        self.assertEqual(startup_task.attrib["DisplayName"], "CrossPaste")
 
         protocol = apps[0].find("m:Extensions/uap:Extension[@Category='windows.protocol']/uap:Protocol", ns)
         self.assertIsNotNone(protocol)
@@ -611,6 +622,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             # Every section heading in the latest version across all 10 whats-new locales must
             # survive the Store 1490 UTF-16 code-unit limit (no silent section truncation).
             expected_locales = ("de", "en", "es", "fa", "fr", "ja", "ko", "pt", "zh", "zh-Hant")
+            headings_by_lang: dict[str, list[str]] = {}
             for lang in expected_locales:
                 lang_md = (
                     REPO_ROOT / "crates" / "crosspaste-ui-core" / "whats-new" / f"{lang}.md"
@@ -643,6 +655,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
                         buf = line if not buf else f"{buf}\n{line}"
                 flush_buf()
                 self.assertEqual(len(headings), 3, f"Expected 3 headings for {base_ver} in {lang}.md")
+                headings_by_lang[lang] = headings
                 u16_len = len(out.encode("utf-16-le")) // 2
                 self.assertLessEqual(
                     u16_len,
@@ -1081,8 +1094,8 @@ class WindowsPackagingConfigTests(unittest.TestCase):
                     unzip_good_proc.stdout,
                     f"Non-Python LC_ALL=C summary mismatch for {lang}",
                 )
-            for zh_heading in ("• ⚡ 原生桌面架构与性能升级", "• 🔒 同步协议 v4", "• 🔔 通知中心、界面焕新与扩展集成"):
-                self.assertIn(zh_heading, unzip_good_proc.stdout)
+            for zh_heading in headings_by_lang["zh"]:
+                self.assertIn(f"• {zh_heading}", unzip_good_proc.stdout)
             # Large inner MSIX (>1500 entries so unzip -Z1 output exceeds OS pipe buffer) must not
             # fail with SIGPIPE (141) under pipefail in the unzip-only fallback.
             large_arm64_msix = make_msix(
