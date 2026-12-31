@@ -1,6 +1,7 @@
-//! Wire DTOs and constants for the local `/cli` HTTP API (1:1 port of Kotlin `CliApi.kt`).
+//! Wire DTOs and constants for the local `/cli` HTTP API.
 //!
-//! Struct field order matches Kotlin's declaration order for wire parity.
+//! Re-exported from `crosspaste-cli-protocol` so the thin `crosspaste` CLI shares the exact wire
+//! contract without depending on `crosspaste-app`.
 
 use serde::{Deserialize, Serialize};
 

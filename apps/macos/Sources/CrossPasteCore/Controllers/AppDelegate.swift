@@ -155,6 +155,7 @@ public enum TrayIconLoader {
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     private let launchOptions: LaunchOptions
+    private var launchedAsLoginItem = false
     private let lifecycle: AppLifecycleController
     private let localeStore: LocaleStore
     private let settingsStore: SettingsStore
@@ -365,7 +366,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         self.pastePanelController.store.onBeforeSendPasteKeystroke = suppressPasteHotKeys
     }
 
+    private var effectiveStartMinimized: Bool {
+        launchOptions.startMinimized || launchedAsLoginItem
+    }
+
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        launchedAsLoginItem = LaunchOptions.isLaunchedAsLoginItem()
         AppIconLoader.applyApplicationIcon()
         setupSignalHandlers()
         setupMainMenu()
@@ -405,7 +411,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         case let .running(syncStatus, _):
             attachStoresToActiveHost(syncStatus: syncStatus)
             let isFirstLaunch = lifecycle.activeHost?.isFirstLaunch() ?? false
-            if !launchOptions.startMinimized {
+            if !effectiveStartMinimized {
                 FirstLaunchHandler.handleFirstLaunch(
                     firstLaunch: isFirstLaunch,
                     firstLaunchCompleted: firstLaunchCompleted,
@@ -421,7 +427,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         case let .alreadyRunning(runningPid):
             let message = AppLifecycleController.describe(.AlreadyRunning(runningPid: runningPid))
             fputs("CrossPaste: \(message)\n", stderr)
-            if !launchOptions.startMinimized {
+            if !effectiveStartMinimized {
                 showDiagnosticAlert(title: "CrossPaste Is Already Running", message: message)
             }
             NSApp.terminate(nil)
