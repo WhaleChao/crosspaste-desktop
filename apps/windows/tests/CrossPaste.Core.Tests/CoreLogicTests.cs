@@ -453,6 +453,8 @@ internal sealed class FakeHost : ICrossPasteHost
         return new FakeLocaleSubscriptionHandle();
     }
 
+    public SettingsSnapshot RefreshLaunchAtLogin() => CurrentSettings();
+
     public SettingsSnapshot CurrentSettings()
     {
         if (StoredSettings is not null)
@@ -547,6 +549,8 @@ internal sealed class FakeHost : ICrossPasteHost
             EnableExpirationCleanup = patch.EnableExpirationCleanup ?? current.EnableExpirationCleanup,
             ImageCleanTimeIndex = patch.ImageCleanTimeIndex ?? current.ImageCleanTimeIndex,
             FileCleanTimeIndex = patch.FileCleanTimeIndex ?? current.FileCleanTimeIndex,
+            TextRetentionMinutes = patch.TextRetentionMinutes ?? current.TextRetentionMinutes,
+            ClearSystemClipboardOnExpire = patch.ClearSystemClipboardOnExpire ?? current.ClearSystemClipboardOnExpire,
             EnableThresholdCleanup = patch.EnableThresholdCleanup ?? current.EnableThresholdCleanup,
             MaxStorageMib = patch.MaxStorageMib ?? current.MaxStorageMib,
             CleanupPercentage = patch.CleanupPercentage ?? current.CleanupPercentage,
@@ -639,8 +643,8 @@ internal sealed class FakeHost : ICrossPasteHost
             PlatformVersion: "11",
             Arch: "x86_64",
             Port: 14567),
-        OnlineDevices: Array.Empty<PairedDeviceViewModel>(),
-        OfflineDevices: Array.Empty<PairedDeviceViewModel>(),
+        OnlineDevices: Array.Empty<DeviceUiModel>(),
+        OfflineDevices: Array.Empty<DeviceUiModel>(),
         NearbyDevices: Array.Empty<NearbyDeviceViewModel>(),
         BlockedDevices: BlockedDevicesList.ToArray(),
         SearchingNearby: false,
@@ -2833,6 +2837,16 @@ public sealed class CoreLogicTests
         Assert.True(StorageStore.IsSupportedImportArchivePath(@"C:\exports\BACKUP.DATA"));
         Assert.False(StorageStore.IsSupportedImportArchivePath(@"C:\exports\backup.zip"));
         Assert.False(StorageStore.IsSupportedImportArchivePath(null));
+
+        var textOptions = StorageStore.LoadTextRetentionOptions();
+        Assert.Equal(0, textOptions[0].Minutes);
+        Assert.Equal("forever", textOptions[0].UnitKey);
+        Assert.Contains(textOptions, o => o.Minutes == 1 && o.UnitKey == "minute");
+        Assert.Contains(textOptions, o => o.Minutes == 30 && o.UnitKey == "minute");
+
+        var withCustom = StorageStore.LoadTextRetentionOptionsForSelection(7);
+        Assert.Equal(textOptions.Length + 1, withCustom.Length);
+        Assert.Contains(withCustom, o => o.Minutes == 7 && o.Quantity == 7 && o.UnitKey == "minute");
     }
 
     [Fact]

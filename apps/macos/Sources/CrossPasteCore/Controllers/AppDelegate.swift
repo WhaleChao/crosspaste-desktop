@@ -188,6 +188,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private var statusMenu: NSMenu?
     private var trayMenuItemsByEntry: [TrayMenuEntry: NSMenuItem] = [:]
     private var signalSources: [DispatchSourceSignal] = []
+    private let perfRunner = PerfScenarioRunner.fromEnvironment()
 
     public init(launchOptions: LaunchOptions) {
         self.launchOptions = launchOptions
@@ -388,6 +389,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        ShellLogger.info("AppDelegate", "Application terminating; shutting down macOS shell and host")
         updateStore.stopPeriodicChecks()
         networkMonitor.stop()
         removeHideWindowMonitors()
@@ -408,9 +410,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
     private func handleStartupState(_ state: HostLifecycleState) {
         switch state {
-        case let .running(syncStatus, _):
-            attachStoresToActiveHost(syncStatus: syncStatus)
+        case let .running(syncStatus, appInstanceId):
             let isFirstLaunch = lifecycle.activeHost?.isFirstLaunch() ?? false
+            ShellLogger.info(
+                "AppDelegate",
+                "Host running (appInstanceId=\(appInstanceId), firstLaunch=\(isFirstLaunch), startMinimized=\(launchOptions.startMinimized), loginItem=\(launchedAsLoginItem), syncStatus=\(syncStatus))"
+            )
+            attachStoresToActiveHost(syncStatus: syncStatus)
+            perfRunner?.onHostReady(
+                firstLaunch: isFirstLaunch,
+                panelController: panelController,
+                store: store
+            )
             if !effectiveStartMinimized {
                 FirstLaunchHandler.handleFirstLaunch(
                     firstLaunch: isFirstLaunch,
@@ -426,6 +437,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
         case let .alreadyRunning(runningPid):
             let message = AppLifecycleController.describe(.AlreadyRunning(runningPid: runningPid))
+            ShellLogger.info("AppDelegate", "Exiting duplicate instance: \(message)")
             fputs("CrossPaste: \(message)\n", stderr)
             if !effectiveStartMinimized {
                 showDiagnosticAlert(title: "CrossPaste Is Already Running", message: message)
@@ -433,8 +445,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             NSApp.terminate(nil)
 
         case let .failed(message):
+            ShellLogger.error("AppDelegate", "Startup failed: \(message)")
+            let crashLogPath = ShellLogger.recordCrashLog("macOS startup failed: \(message)")
             fputs("CrossPaste startup failed: \(message)\n", stderr)
-            showDiagnosticAlert(title: "CrossPaste Failed to Start", message: message)
+            let alertMessage = if let crashLogPath {
+                "\(message)\n\nDetails were written to:\n\(crashLogPath)"
+            } else {
+                message
+            }
+            showDiagnosticAlert(title: "CrossPaste Failed to Start", message: alertMessage)
             NSApp.terminate(nil)
 
         case .idle, .starting, .stopped:
@@ -500,6 +519,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     private func recoverFromMigrationFailure(errorMessage: String) {
+        ShellLogger.warn("AppDelegate", "Recovering host after storage migration failure: \(errorMessage)")
         networkMonitor.stop()
         panelController.hidePanel(restoreFocus: false)
         notificationStore.detach()

@@ -34,7 +34,7 @@ pub use repository::{LocalPlugin, MANIFEST_FILE_NAME, PluginEnableApproval, Plug
 pub use requirements::{find_missing_executables, plugin_extra_path_dirs};
 pub use runner::{
     PluginExecutionOutcome, PluginFailureKind, PluginPasteInputDto, PluginPasteSink,
-    PluginRunContext, ProcessPluginRunner, build_paste_input_dto,
+    PluginRunContext, ProcessPluginRunner, build_paste_input_dto, validate_open_url,
 };
 pub use service::{
     HostToPluginMessage, MAX_CONTROL_LINE_BYTES, MAX_STDERR_LINES, PluginApiBootstrap,

@@ -10,10 +10,13 @@ use crosspaste_storage::plugin::{PluginApprovalRecord, PluginState, PluginStateD
 use tokio::sync::{Mutex, watch};
 
 use super::compatibility::{PluginEnvironment, PluginProblem, check_plugin_compatibility};
+use super::executor::is_symlink_or_reparse_point;
 use super::manifest::{PluginManifest, PluginPlatform};
 use super::requirements::{find_missing_executables, plugin_extra_path_dirs};
 
 pub const MANIFEST_FILE_NAME: &str = "manifest.json";
+/// Hard byte cap for reading `manifest.json` during background repository scanning.
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 /// Exact manifest properties the user reviewed and confirmed in the enable dialog.
 ///
@@ -314,7 +317,32 @@ fn scan_plugins(
         Ok(entries) => entries
             .filter_map(Result::ok)
             .map(|entry| entry.path())
-            .filter(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()))
+            .filter(|path| {
+                let Some(file_name) = path.file_name() else {
+                    return false;
+                };
+                let Ok(meta) = std::fs::symlink_metadata(path) else {
+                    return false;
+                };
+                if is_symlink_or_reparse_point(&meta) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "Ignoring symbolic link or reparse point in plugins directory"
+                    );
+                    return false;
+                }
+                if !meta.is_dir() {
+                    return false;
+                }
+                if !is_valid_plugin_directory_name(file_name) {
+                    tracing::warn!(
+                        name = %file_name.to_string_lossy(),
+                        "Ignoring hidden or abnormal plugin directory"
+                    );
+                    return false;
+                }
+                true
+            })
             .collect(),
         Err(error) => {
             if error.kind() != std::io::ErrorKind::NotFound {
@@ -383,9 +411,18 @@ fn scan_plugins(
         .collect()
 }
 
+fn is_valid_plugin_directory_name(name: &std::ffi::OsStr) -> bool {
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    !text.is_empty() && !text.starts_with('.') && !text.chars().any(char::is_control)
+}
+
 fn read_manifest(directory: &Path) -> Result<PluginManifest, String> {
     let path = directory.join(MANIFEST_FILE_NAME);
-    let text = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let text =
+        crosspaste_core::file_utils::read_regular_file_to_string_bounded(&path, MAX_MANIFEST_BYTES)
+            .map_err(|error| error.to_string())?;
     serde_json::from_str(&text).map_err(|error| error.to_string())
 }
 

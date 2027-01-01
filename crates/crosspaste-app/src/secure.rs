@@ -381,6 +381,15 @@ impl SecureStore {
         Ok(())
     }
 
+    /// Pre-loads both the trusted peer key-ID set and peer transport security caches so async
+    /// HTTP/TLS/WebSocket request paths never cold-hit SQLite on Tokio worker threads.
+    pub fn warm_caches(&self) -> Result<(), crosspaste_storage::Error> {
+        let mut cache = lock(&self.cache);
+        cache.ensure_crypt_keys_loaded(&self.secure_io)?;
+        cache.ensure_transport_loaded(&self.secure_io)?;
+        Ok(())
+    }
+
     /// The processor that encrypts for and decrypts from a trusted peer, built once per key.
     pub fn get_message_processor(
         &self,
@@ -389,6 +398,12 @@ impl SecureStore {
         let mut cache = lock(&self.cache);
         if let Some(processor) = cache.processors.get(app_instance_id) {
             return Ok(processor.clone());
+        }
+        cache
+            .ensure_crypt_keys_loaded(&self.secure_io)
+            .map_err(MessageProcessorError::Storage)?;
+        if !cache.crypt_key_peers.contains(app_instance_id) {
+            return Err(MessageProcessorError::NotFound);
         }
         let serialized = self
             .secure_io

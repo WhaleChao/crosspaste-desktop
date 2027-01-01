@@ -28,7 +28,8 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
 
 use crate::pasteboard::{
-    PasteboardChange, PasteboardContents, PasteboardReadOptions, PasteboardSnapshot, RemoteSource,
+    ClearClipboardOutcome, PasteboardChange, PasteboardContents, PasteboardReadOptions,
+    PasteboardSnapshot, RemoteSource,
 };
 
 use super::active_app::{ActiveAppResolver, LinuxActiveApp};
@@ -149,6 +150,10 @@ enum Command {
         payloads: MimePayloads,
         local_only: bool,
         reply: mpsc::SyncSender<Option<i64>>,
+    },
+    ClearSelection {
+        expected_change_count: i64,
+        reply: mpsc::SyncSender<ClearClipboardOutcome>,
     },
     ReadOwnPayloads {
         reply: mpsc::SyncSender<Option<SharedMimePayloads>>,
@@ -450,6 +455,25 @@ impl X11Backend {
         reply_rx.recv_timeout(CMD_TIMEOUT).ok().flatten()
     }
 
+    pub(crate) fn clear_if_unchanged(&self, expected_change_count: i64) -> ClearClipboardOutcome {
+        if !self.is_alive() {
+            return ClearClipboardOutcome::TemporaryFailure;
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .send_command(Command::ClearSelection {
+                expected_change_count,
+                reply: reply_tx,
+            })
+            .is_none()
+        {
+            return ClearClipboardOutcome::TemporaryFailure;
+        }
+        reply_rx
+            .recv_timeout(CMD_TIMEOUT)
+            .unwrap_or(ClearClipboardOutcome::TemporaryFailure)
+    }
+
     pub(crate) fn subscribe_changes(
         &self,
         on_change: Box<dyn Fn() + Send + Sync>,
@@ -513,6 +537,7 @@ fn run_x11_loop(
         })
     };
     let mut last_poll_at = Instant::now();
+    let mut pending_own_clear = false;
     let x11_fd = conn.stream().as_raw_fd();
     let max_direct_bytes = conn
         .maximum_request_bytes()
@@ -528,6 +553,7 @@ fn run_x11_loop(
                     local_only,
                     reply,
                 } => {
+                    pending_own_clear = false;
                     let result = handle_write_selection(
                         &conn,
                         owner_window,
@@ -545,6 +571,36 @@ fn run_x11_loop(
                     {
                         polled.owner = owner_window;
                         polled.timestamp = Some(ownership_timestamp);
+                    }
+                    let _ = reply.send(result);
+                }
+                Command::ClearSelection {
+                    expected_change_count,
+                    reply,
+                } => {
+                    let result = handle_clear_selection(
+                        &conn,
+                        owner_window,
+                        &atoms,
+                        xfixes_active,
+                        &mut last_polled_identity,
+                        &meta,
+                        &subscribers,
+                        &active_app_resolver,
+                        expected_change_count,
+                        &mut owned_by_atom,
+                        &mut owned_order,
+                        &mut deferred_events,
+                    );
+                    if matches!(result, ClearClipboardOutcome::Cleared(_)) {
+                        pending_own_clear = xfixes_active;
+                        if let Some(polled) = last_polled_identity.as_mut() {
+                            polled.owner = x11rb::NONE;
+                            polled.timestamp = None;
+                        }
+                        if !xfixes_active {
+                            last_poll_at = Instant::now();
+                        }
                     }
                     let _ = reply.send(result);
                 }
@@ -582,6 +638,7 @@ fn run_x11_loop(
                 ownership_timestamp,
                 &mut outgoing_incrs,
                 max_direct_bytes,
+                &mut pending_own_clear,
                 event,
             );
         }
@@ -600,6 +657,7 @@ fn run_x11_loop(
                         ownership_timestamp,
                         &mut outgoing_incrs,
                         max_direct_bytes,
+                        &mut pending_own_clear,
                         event,
                     );
                 }
@@ -698,6 +756,7 @@ fn run_x11_loop(
                         ownership_timestamp,
                         &mut outgoing_incrs,
                         max_direct_bytes,
+                        &mut pending_own_clear,
                         event,
                     );
                 }
@@ -896,6 +955,188 @@ fn handle_write_selection(
     Some(guard.change_count)
 }
 
+/// Result of verifying the live X11 `CLIPBOARD` selection against the last polled identity
+/// before clearing in non-XFixes fallback polling mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoXfixesClearPrecheck {
+    /// Live owner and (for external owners) ICCCM `TIMESTAMP` match the last polled snapshot.
+    Unchanged,
+    /// Selection owner or `TIMESTAMP` changed since the last poll; `record_external_owner` is
+    /// `Some(owner)` when an external change should be recorded into snapshot metadata.
+    Changed {
+        record_external_owner: Option<Window>,
+    },
+    /// Could not confirm the selection is unchanged (for example, an external owner did not
+    /// provide an ICCCM `TIMESTAMP`), so clearing must be skipped conservatively.
+    Unverifiable,
+}
+
+fn evaluate_no_xfixes_clear_precheck(
+    last_polled_identity: Option<SelectionIdentity>,
+    live_identity: SelectionIdentity,
+    owner_window: Window,
+) -> NoXfixesClearPrecheck {
+    let Some(expected) = last_polled_identity else {
+        return NoXfixesClearPrecheck::Unverifiable;
+    };
+
+    if live_identity.owner == owner_window {
+        if expected.owner == owner_window {
+            NoXfixesClearPrecheck::Unchanged
+        } else {
+            NoXfixesClearPrecheck::Changed {
+                record_external_owner: None,
+            }
+        }
+    } else if live_identity.owner == x11rb::NONE {
+        NoXfixesClearPrecheck::Changed {
+            record_external_owner: (expected.owner != x11rb::NONE).then_some(x11rb::NONE),
+        }
+    } else if expected.owner != live_identity.owner {
+        NoXfixesClearPrecheck::Changed {
+            record_external_owner: Some(live_identity.owner),
+        }
+    } else {
+        match (expected.timestamp, live_identity.timestamp) {
+            (Some(exp_ts), Some(live_ts)) if exp_ts == live_ts => NoXfixesClearPrecheck::Unchanged,
+            (_, Some(_)) => NoXfixesClearPrecheck::Changed {
+                record_external_owner: Some(live_identity.owner),
+            },
+            _ => NoXfixesClearPrecheck::Unverifiable,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_clear_selection(
+    conn: &RustConnection,
+    owner_window: Window,
+    atoms: &X11Atoms,
+    xfixes_active: bool,
+    last_polled_identity: &mut Option<SelectionIdentity>,
+    meta: &Arc<Mutex<X11SnapshotMeta>>,
+    subscribers: &Arc<SubscriberRegistry>,
+    active_app_resolver: &Arc<ActiveAppResolver>,
+    expected_change_count: i64,
+    owned_by_atom: &mut HashMap<Atom, Arc<Vec<u8>>>,
+    owned_order: &mut Vec<(String, Atom, Arc<Vec<u8>>)>,
+    deferred_events: &mut VecDeque<Event>,
+) -> ClearClipboardOutcome {
+    if meta.lock().unwrap_or_else(|e| e.into_inner()).change_count != expected_change_count {
+        return ClearClipboardOutcome::Changed;
+    }
+
+    // Acquire a server timestamp BEFORE re-verifying the live selection so that any external copy
+    // landing after `ts` will carry a newer X server last-change time and cause
+    // `SetSelectionOwner(NONE, CLIPBOARD, ts)` to be atomically ignored by the X server.
+    let ts = acquire_server_timestamp(
+        conn,
+        owner_window,
+        atoms.server_timestamp_prop,
+        deferred_events,
+    );
+    if ts == x11rb::CURRENT_TIME {
+        warn!("Timed out acquiring X11 server timestamp before clearing CLIPBOARD");
+        return ClearClipboardOutcome::TemporaryFailure;
+    }
+
+    if xfixes_active {
+        // Buffer any X11 events that arrived on the socket so we notice an external copy before
+        // issuing `SetSelectionOwner(NONE)`.
+        while let Ok(Some(ev)) = conn.poll_for_event() {
+            deferred_events.push_back(ev);
+        }
+        let saw_external_change = deferred_events.iter().any(|ev| {
+            matches!(
+                ev,
+                Event::XfixesSelectionNotify(n)
+                    if n.selection == atoms.clipboard && n.owner != owner_window
+            ) || matches!(ev, Event::SelectionClear(c) if c.selection == atoms.clipboard)
+        });
+        if saw_external_change {
+            return ClearClipboardOutcome::Changed;
+        }
+    } else {
+        // Without XFixes, poll notifications lag up to `NO_XFIXES_POLL_INTERVAL`. Re-query the
+        // live owner and external ICCCM `TIMESTAMP` right before clearing so an unpolled copy is
+        // never wiped.
+        let Ok(live_owner) = conn
+            .get_selection_owner(atoms.clipboard)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.owner)
+            .ok_or(())
+        else {
+            return ClearClipboardOutcome::TemporaryFailure;
+        };
+        let live_identity = SelectionIdentity {
+            owner: live_owner,
+            timestamp: probe_external_clipboard_timestamp(live_owner, owner_window),
+        };
+        match evaluate_no_xfixes_clear_precheck(*last_polled_identity, live_identity, owner_window)
+        {
+            NoXfixesClearPrecheck::Unchanged => {}
+            NoXfixesClearPrecheck::Changed {
+                record_external_owner,
+            } => {
+                *last_polled_identity = Some(live_identity);
+                if let Some(ext_owner) = record_external_owner {
+                    record_external_clipboard_change(
+                        ext_owner,
+                        meta,
+                        subscribers,
+                        active_app_resolver,
+                    );
+                }
+                return ClearClipboardOutcome::Changed;
+            }
+            NoXfixesClearPrecheck::Unverifiable => {
+                return ClearClipboardOutcome::Changed;
+            }
+        }
+    }
+
+    if conn
+        .set_selection_owner(x11rb::NONE, atoms.clipboard, ts)
+        .is_err()
+    {
+        return ClearClipboardOutcome::TemporaryFailure;
+    }
+    let Ok(current_owner) = conn
+        .get_selection_owner(atoms.clipboard)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.owner)
+        .ok_or(())
+    else {
+        return ClearClipboardOutcome::TemporaryFailure;
+    };
+    if current_owner != x11rb::NONE {
+        warn!(
+            current_owner,
+            "Skipped clearing X11 CLIPBOARD because ownership was superseded"
+        );
+        return if current_owner == owner_window {
+            ClearClipboardOutcome::TemporaryFailure
+        } else {
+            ClearClipboardOutcome::Changed
+        };
+    }
+
+    owned_by_atom.clear();
+    owned_order.clear();
+
+    let mut guard = meta.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.change_count != expected_change_count {
+        return ClearClipboardOutcome::Changed;
+    }
+    guard.change_count += 1;
+    guard.own_written = false;
+    guard.own_local_only = false;
+    guard.active_app = None;
+    ClearClipboardOutcome::Cleared(guard.change_count)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_x11_event(
     conn: &RustConnection,
@@ -909,6 +1150,7 @@ fn handle_x11_event(
     ownership_timestamp: u32,
     outgoing_incrs: &mut HashMap<(Window, Atom), OutgoingIncr>,
     max_direct_bytes: usize,
+    pending_own_clear: &mut bool,
     event: Event,
 ) {
     match event {
@@ -917,6 +1159,12 @@ fn handle_x11_event(
                 debug!("XFixesSelectionNotify echoed our own CLIPBOARD ownership");
                 return;
             }
+            if ev.owner == x11rb::NONE && *pending_own_clear {
+                *pending_own_clear = false;
+                debug!("XFixesSelectionNotify echoed our own CLIPBOARD clear");
+                return;
+            }
+            *pending_own_clear = false;
             record_external_clipboard_change(ev.owner, meta, subscribers, active_app_resolver);
         }
         Event::SelectionClear(ev) if ev.selection == atoms.clipboard => {
@@ -1224,7 +1472,7 @@ fn read_external_clipboard(
     let probe_prop = intern_atom(&conn, "CROSSPASTE_TARGETS")?;
     let timestamp_prop = intern_atom(&conn, "CROSSPASTE_TIMESTAMP")?;
     let data_prop = intern_atom(&conn, "CROSSPASTE_CLIPBOARD")?;
-    let window = create_reader_window(&conn, root)?;
+    let mut window = create_reader_window(&conn, root)?;
 
     let contents = match await_targets_on_conn(
         &conn,
@@ -1254,7 +1502,8 @@ fn read_external_clipboard(
                 |target_name, max_bytes| {
                     convert_and_read_target(
                         &conn,
-                        window,
+                        root,
+                        &mut window,
                         clipboard,
                         target_name,
                         data_prop,
@@ -1266,7 +1515,7 @@ fn read_external_clipboard(
 
             read_result.filter(|_| {
                 let owner_after = current_selection_owner(&conn, clipboard).unwrap_or(0);
-                let timestamp_after = if timestamp_before.is_some() {
+                let timestamp_after = if timestamp_before.is_some() && window != x11rb::NONE {
                     read_selection_timestamp(
                         &conn,
                         window,
@@ -1295,8 +1544,10 @@ fn read_external_clipboard(
         _ => None,
     };
 
-    let _ = conn.destroy_window(window);
-    let _ = conn.flush();
+    if window != x11rb::NONE {
+        let _ = conn.destroy_window(window);
+        let _ = conn.flush();
+    }
     contents
 }
 
@@ -1455,21 +1706,41 @@ fn read_atom_names(conn: &RustConnection, window: Window, property: Atom) -> Vec
     names
 }
 
+fn recreate_reader_window(conn: &RustConnection, root: Window, window: &mut Window) {
+    if *window != x11rb::NONE {
+        let _ = conn.destroy_window(*window);
+    }
+    *window = create_reader_window(conn, root).unwrap_or(x11rb::NONE);
+    let _ = conn.flush();
+}
+
+/// ICCCM §2.7.2: the `INCR` property carries a 32-bit lower-bound byte size hint. If it already
+/// exceeds `max_bytes`, the reader can abort before deleting the property (never starting the
+/// owner's chunk stream).
+fn incr_size_hint_exceeds_limit(hint_bytes: Option<u32>, max_bytes: usize) -> bool {
+    hint_bytes.is_some_and(|hint| (hint as usize) > max_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn convert_and_read_target(
     conn: &RustConnection,
-    window: Window,
+    root: Window,
+    window: &mut Window,
     clipboard: Atom,
     target_name: &str,
     property: Atom,
     incr_atom: Atom,
     max_bytes: usize,
 ) -> MimeReadResult {
+    if *window == x11rb::NONE {
+        return MimeReadResult::Unavailable;
+    }
     let Some(target) = intern_atom(conn, target_name) else {
         return MimeReadResult::Unavailable;
     };
-    let _ = conn.delete_property(window, property);
+    let _ = conn.delete_property(*window, property);
     if conn
-        .convert_selection(window, clipboard, target, property, x11rb::CURRENT_TIME)
+        .convert_selection(*window, clipboard, target, property, x11rb::CURRENT_TIME)
         .is_err()
         || conn.flush().is_err()
     {
@@ -1478,7 +1749,7 @@ fn convert_and_read_target(
 
     let Some(ev) = wait_for_selection_notify(
         conn,
-        window,
+        *window,
         clipboard,
         target,
         property,
@@ -1490,27 +1761,44 @@ fn convert_and_read_target(
         return MimeReadResult::Unavailable;
     }
 
-    let Ok(cookie) = conn.get_property(false, window, ev.property, AtomEnum::ANY, 0, 0) else {
+    // Read 1 long (4 bytes) so `INCR` replies immediately expose their 32-bit lower-bound size
+    // hint without consuming the property (`delete = false`).
+    let Ok(cookie) = conn.get_property(false, *window, ev.property, AtomEnum::ANY, 0, 1) else {
         return MimeReadResult::Unavailable;
     };
     let Ok(first) = cookie.reply() else {
         return MimeReadResult::Unavailable;
     };
     if first.type_ == incr_atom {
-        return read_incr_property(conn, window, ev.property, max_bytes);
+        let hint_bytes = first.value32().and_then(|mut it| it.next());
+        if incr_size_hint_exceeds_limit(hint_bytes, max_bytes) {
+            warn!(
+                target = target_name,
+                hint_bytes = hint_bytes.unwrap_or_default(),
+                max_bytes,
+                "X11 INCR clipboard lower-bound size hint exceeded read limit; aborting before streaming"
+            );
+            // Do NOT delete the INCR property (deleting it tells the owner to start streaming
+            // chunks under ICCCM §2.7.2). Destroy and recreate the reader window instead so the
+            // owner abandons the transfer cleanly.
+            recreate_reader_window(conn, root, window);
+            return MimeReadResult::Oversized;
+        }
+        return read_incr_property(conn, root, window, ev.property, max_bytes);
     }
-    if (first.bytes_after as usize) > max_bytes {
+    let total_len = first.value.len().saturating_add(first.bytes_after as usize);
+    if total_len > max_bytes {
         warn!(
             target = target_name,
-            len = first.bytes_after,
+            len = total_len,
             max_bytes,
             "X11 clipboard payload exceeded read limit; skipping"
         );
-        let _ = conn.delete_property(window, ev.property);
+        let _ = conn.delete_property(*window, ev.property);
         return MimeReadResult::Oversized;
     }
 
-    read_full_property(conn, window, ev.property, max_bytes)
+    read_full_property(conn, *window, ev.property, max_bytes)
 }
 
 fn read_full_property(
@@ -1582,28 +1870,38 @@ fn read_full_property(
 
 fn read_incr_property(
     conn: &RustConnection,
-    window: Window,
+    root: Window,
+    window: &mut Window,
     property: Atom,
     max_bytes: usize,
 ) -> MimeReadResult {
     // Deleting the INCR property signals the owner to send the first chunk.
-    if conn.delete_property(window, property).is_err() || conn.flush().is_err() {
+    if conn.delete_property(*window, property).is_err() || conn.flush().is_err() {
+        recreate_reader_window(conn, root, window);
         return MimeReadResult::Unavailable;
     }
 
     let mut out = Vec::new();
     loop {
         let deadline = Instant::now() + INCR_CHUNK_TIMEOUT;
-        let arrived = wait_for_property_new_value(conn, window, property, deadline);
+        let arrived = wait_for_property_new_value(conn, *window, property, deadline);
         if !arrived {
-            let _ = conn.delete_property(window, property);
+            // Never delete `property` on INCR abort (ICCCM §2.7.2 treats deletion as ACK for the
+            // next chunk); replace the reader window so stale chunks cannot corrupt later targets.
+            recreate_reader_window(conn, root, window);
             return MimeReadResult::Unavailable;
         }
         let remaining = max_bytes.saturating_sub(out.len());
-        let chunk = match read_full_property_allow_empty(conn, window, property, remaining) {
+        let chunk = match read_full_property_allow_empty(conn, *window, property, remaining) {
             MimeReadResult::Data(chunk) => chunk,
-            MimeReadResult::Oversized => return MimeReadResult::Oversized,
-            MimeReadResult::Unavailable => return MimeReadResult::Unavailable,
+            MimeReadResult::Oversized => {
+                recreate_reader_window(conn, root, window);
+                return MimeReadResult::Oversized;
+            }
+            MimeReadResult::Unavailable => {
+                recreate_reader_window(conn, root, window);
+                return MimeReadResult::Unavailable;
+            }
         };
         if chunk.is_empty() {
             return if out.is_empty() {
@@ -1613,6 +1911,7 @@ fn read_incr_property(
             };
         }
         if out.len().saturating_add(chunk.len()) > max_bytes {
+            recreate_reader_window(conn, root, window);
             return MimeReadResult::Oversized;
         }
         out.extend_from_slice(&chunk);
@@ -1641,8 +1940,6 @@ fn read_full_property_allow_empty(
             len = probe.bytes_after,
             max_bytes, "X11 INCR clipboard payload exceeded read limit; aborting read"
         );
-        let _ = conn.delete_property(window, property);
-        let _ = conn.flush();
         return MimeReadResult::Oversized;
     }
 
@@ -1656,8 +1953,6 @@ fn read_full_property_allow_empty(
                 len = out.len(),
                 max_bytes, "X11 INCR clipboard payload exceeded read limit; aborting read"
             );
-            let _ = conn.delete_property(window, property);
-            let _ = conn.flush();
             return MimeReadResult::Oversized;
         }
         let request_longs = u32::try_from(remaining.div_ceil(4))
@@ -1684,8 +1979,6 @@ fn read_full_property_allow_empty(
                 len = out.len().saturating_add(reply.value.len()),
                 max_bytes, "X11 INCR clipboard payload exceeded read limit; aborting read"
             );
-            let _ = conn.delete_property(window, property);
-            let _ = conn.flush();
             return MimeReadResult::Oversized;
         }
         let chunk_len = reply.value.len();
@@ -1968,5 +2261,140 @@ mod tests {
             utf8_target,
             data_prop
         ));
+    }
+
+    #[test]
+    fn incr_size_hint_exceeds_limit_handles_boundaries() {
+        assert!(!incr_size_hint_exceeds_limit(None, 4096));
+        assert!(!incr_size_hint_exceeds_limit(Some(0), 4096));
+        assert!(!incr_size_hint_exceeds_limit(Some(4096), 4096));
+        assert!(incr_size_hint_exceeds_limit(Some(4097), 4096));
+        assert!(incr_size_hint_exceeds_limit(
+            Some(u32::MAX),
+            64 * 1024 * 1024
+        ));
+    }
+
+    #[test]
+    fn no_xfixes_clear_precheck_blocks_unpolled_and_unverifiable_changes() {
+        let our_win: Window = 100;
+        let app_a: Window = 200;
+        let app_b: Window = 300;
+
+        // Matching external owner + TIMESTAMP allows clear.
+        assert_eq!(
+            evaluate_no_xfixes_clear_precheck(
+                Some(SelectionIdentity {
+                    owner: app_a,
+                    timestamp: Some(1000),
+                }),
+                SelectionIdentity {
+                    owner: app_a,
+                    timestamp: Some(1000),
+                },
+                our_win,
+            ),
+            NoXfixesClearPrecheck::Unchanged
+        );
+
+        // Matching own window allows clear even if polled timestamp is None vs Some(ts).
+        assert_eq!(
+            evaluate_no_xfixes_clear_precheck(
+                Some(SelectionIdentity {
+                    owner: our_win,
+                    timestamp: Some(1234),
+                }),
+                SelectionIdentity {
+                    owner: our_win,
+                    timestamp: None,
+                },
+                our_win,
+            ),
+            NoXfixesClearPrecheck::Unchanged
+        );
+
+        // Different external owner between polls is detected as changed and reported.
+        assert_eq!(
+            evaluate_no_xfixes_clear_precheck(
+                Some(SelectionIdentity {
+                    owner: app_a,
+                    timestamp: Some(1000),
+                }),
+                SelectionIdentity {
+                    owner: app_b,
+                    timestamp: Some(1100),
+                },
+                our_win,
+            ),
+            NoXfixesClearPrecheck::Changed {
+                record_external_owner: Some(app_b),
+            }
+        );
+
+        // Same external owner with newer TIMESTAMP is detected as changed and reported.
+        assert_eq!(
+            evaluate_no_xfixes_clear_precheck(
+                Some(SelectionIdentity {
+                    owner: app_a,
+                    timestamp: Some(1000),
+                }),
+                SelectionIdentity {
+                    owner: app_a,
+                    timestamp: Some(1050),
+                },
+                our_win,
+            ),
+            NoXfixesClearPrecheck::Changed {
+                record_external_owner: Some(app_a),
+            }
+        );
+
+        // External owner without verifiable TIMESTAMP must conservatively skip clearing.
+        assert_eq!(
+            evaluate_no_xfixes_clear_precheck(
+                Some(SelectionIdentity {
+                    owner: app_a,
+                    timestamp: None,
+                }),
+                SelectionIdentity {
+                    owner: app_a,
+                    timestamp: None,
+                },
+                our_win,
+            ),
+            NoXfixesClearPrecheck::Unverifiable
+        );
+        assert_eq!(
+            evaluate_no_xfixes_clear_precheck(
+                Some(SelectionIdentity {
+                    owner: app_a,
+                    timestamp: Some(1000),
+                }),
+                SelectionIdentity {
+                    owner: app_a,
+                    timestamp: None,
+                },
+                our_win,
+            ),
+            NoXfixesClearPrecheck::Unverifiable
+        );
+
+        // Already-cleared selection skips clearing and records change if previously owned.
+        assert_eq!(
+            evaluate_no_xfixes_clear_precheck(
+                Some(SelectionIdentity {
+                    owner: app_a,
+                    timestamp: Some(1000),
+                }),
+                SelectionIdentity {
+                    owner: x11rb::NONE,
+                    timestamp: None,
+                },
+                our_win,
+            ),
+            NoXfixesClearPrecheck::Changed {
+                record_external_owner: Some(x11rb::NONE),
+            }
+        );
     }
 }

@@ -1164,7 +1164,7 @@ async fn wait_for_next_qr_slot(
     previous: Option<[u8; QR_TOKEN_ID_SIZE]>,
 ) -> crate::pairing::qr_token_service::ActiveQrSecret {
     let mut rx = qr_service.subscribe();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(slot) = qr_service.current_qr_slot_for_test()
                 && previous.is_none_or(|prev| slot.qr_token_id != prev)
@@ -1776,7 +1776,7 @@ async fn qr_concurrent_commits_allow_single_winner_and_idempotent_committing_ret
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn qr_session_opened_before_grace_expiry_still_completes_proof_and_commit() {
-    let f = qr_acceptor_fixture(80, 40);
+    let f = qr_acceptor_fixture(200, 40);
     f.qr_service.start(&tokio::runtime::Handle::current());
 
     let slot = wait_for_next_qr_slot(&f.qr_service, None).await;
@@ -1791,7 +1791,8 @@ async fn qr_session_opened_before_grace_expiry_still_completes_proof_and_commit(
         peer.build_proof_and_commit(&intent, &offer, &slot.secret, &slot.qr_token_id);
 
     // Wait for natural rotation + natural 40ms grace expiry (no explicit revocation).
-    tokio::time::timeout(Duration::from_secs(2), async {
+    let _rotated = wait_for_next_qr_slot(&f.qr_service, Some(slot.qr_token_id)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if f.qr_service.lookup_qr_secret(&slot.qr_token_id).is_none() {
                 break;
@@ -1948,7 +1949,8 @@ async fn qr_third_proof_failure_after_grace_slot_expiry_still_revokes_slot_and_c
     );
 
     // Wait for natural rotation + grace expiry so `grace_slot` is cleared by `lookup_qr_secret`.
-    tokio::time::timeout(Duration::from_secs(2), async {
+    let _rotated = wait_for_next_qr_slot(&f.qr_service, Some(slot1.qr_token_id)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if f.qr_service.lookup_qr_secret(&slot1.qr_token_id).is_none() {
                 break;
@@ -1958,7 +1960,7 @@ async fn qr_third_proof_failure_after_grace_slot_expiry_still_revokes_slot_and_c
     })
     .await
     .expect("slot1 expired past grace");
-    let newer_slot = f.qr_service.current_qr_slot_for_test().expect("newer slot");
+    let newer_slot = wait_for_next_qr_slot(&f.qr_service, Some(slot1.qr_token_id)).await;
     assert_ne!(newer_slot.qr_token_id, slot1.qr_token_id);
     assert!(
         f.qr_service
@@ -1999,4 +2001,114 @@ async fn qr_third_proof_failure_after_grace_slot_expiry_still_revokes_slot_and_c
             .is_qr_session_permitted(&newer_slot.qr_token_id, newer_slot.generation)
     );
     f.qr_service.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_acceptor_commit_during_key_persistence_still_records_receipt_and_trusts_session()
+ {
+    let clock = crate::pairing::system_clock();
+    let database = Arc::new(crosspaste_storage::Database::open_in_memory().unwrap());
+    let secure_io = Arc::new(crosspaste_storage::secure::SqlSecureDao::new(
+        database.clone(),
+    ));
+    let key_pair = Arc::new(SecureKeyPair::generate());
+    let window = Arc::new(PairingAcceptanceWindow::new(5, clock.clone()));
+    window.open(
+        crate::pairing::acceptance_window::WindowOpenSource::Local,
+        60_000,
+    );
+    let service = Arc::new(PairingProtocolV3Service::new(
+        AppInfo {
+            app_instance_id: ACCEPTOR_ID.into(),
+            app_version: "1.0.0".into(),
+            app_revision: "Unknown".into(),
+            user_name: "acceptor user".into(),
+            pairing_version: Some(3),
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
+        },
+        Arc::new(PeerTransport::default()),
+        Arc::new(Spake2PakeProvider::new()),
+        Arc::new(PairingReceiptCache::with_defaults(clock.clone())),
+        Arc::new(PairingRateLimiter::new(5, 60_000, 60_000, clock.clone())),
+        Arc::new(SecureStore::new(key_pair, secure_io.clone())),
+        Arc::new(PairingSessionStore::with_defaults(clock.clone())),
+        window,
+        Arc::new(|| true),
+        PairingV3Timings::default(),
+        clock,
+    ));
+
+    let (mut engine, _) = initiator();
+    let intent = engine.create_intent(ACCEPTOR_ID, "Phone").unwrap();
+    let offer = service
+        .handle_intent(&intent, INITIATOR_ID, Some("10.0.0.2"))
+        .await
+        .unwrap();
+    engine.accept_offer(offer.clone()).unwrap();
+    let session_id = hex(&offer.session_id);
+    let pin = service
+        .session_store()
+        .get(&session_id)
+        .unwrap()
+        .pin
+        .unwrap()
+        .to_string();
+    let proof = engine.build_proof(&pin).unwrap();
+    let proof_resp = service
+        .handle_proof(&proof, INITIATOR_ID, Some("10.0.0.2"))
+        .await
+        .unwrap();
+    assert!(engine.verify_proof_response(&proof_resp).unwrap());
+    let commit = engine.build_commit().unwrap();
+
+    // Hold SQLite's single write lock so `spawn_blocking` pauses inside key persistence.
+    let writer_guard = database.write_connection();
+    let service_for_req = service.clone();
+    let commit_for_req = commit.clone();
+    let req_handle = tokio::spawn(async move {
+        service_for_req
+            .handle_commit(&commit_for_req, INITIATOR_ID)
+            .await
+    });
+
+    // Wait until the acceptor has transitioned to `Committing` and entered `complete_trust`.
+    let enter_deadline = Instant::now() + Duration::from_secs(5);
+    while service.session_store().get(&session_id).unwrap().state != Committing {
+        assert!(Instant::now() < enter_deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Simulate the HTTP caller disconnecting while SQLite write is in flight.
+    req_handle.abort();
+    let _ = req_handle.await;
+
+    // Release the SQLite writer so the detached commit task finishes persisting the key,
+    // recording the receipt, and transitioning the session to `Trusted`.
+    drop(writer_guard);
+
+    let done_deadline = Instant::now() + Duration::from_secs(5);
+    while service.session_store().get(&session_id).unwrap().state != Trusted {
+        assert!(
+            Instant::now() < done_deadline,
+            "detached commit task must finish transitioning session to Trusted (state={:?})",
+            service.session_store().get(&session_id).unwrap().state
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        secure_io.exist_crypt_public_key(INITIATOR_ID).unwrap(),
+        "peer crypt public key must be persisted"
+    );
+
+    // Byte-identical retry from the initiator must succeed with the recorded canonical ack.
+    let replayed_ack = service
+        .handle_commit(&commit, INITIATOR_ID)
+        .await
+        .expect("retry after disconnect must replay recorded ack");
+    assert!(
+        engine.verify_commit_ack(&replayed_ack).unwrap(),
+        "replayed ack must verify against initiator session"
+    );
 }

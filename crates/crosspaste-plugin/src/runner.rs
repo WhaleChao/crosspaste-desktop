@@ -109,6 +109,7 @@ pub enum PluginFailureKind {
     OutputTooLarge,
     NoOutput,
     CopyFailed,
+    InvalidUrl(String),
     Message(String),
 }
 
@@ -265,7 +266,11 @@ impl ProcessPluginRunner {
             return PluginExecutionOutcome::Cancelled;
         }
         if !result.stderr.trim().is_empty() {
-            tracing::info!(plugin_id, stderr = %result.stderr, "Plugin stderr");
+            tracing::debug!(
+                plugin_id,
+                stderr_bytes = result.stderr.len(),
+                "Plugin wrote to stderr"
+            );
         }
         match result.exit_code {
             None => {
@@ -363,10 +368,25 @@ impl ProcessPluginRunner {
                 plugin_name,
                 message: text,
             },
-            PluginOutput::OpenUrl => PluginExecutionOutcome::OpenUrl {
-                plugin_name,
-                url: text.trim().to_owned(),
-            },
+            PluginOutput::OpenUrl => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return PluginExecutionOutcome::Failed {
+                        plugin_name,
+                        kind: PluginFailureKind::NoOutput,
+                    };
+                }
+                match validate_open_url(trimmed) {
+                    Some(url) => PluginExecutionOutcome::OpenUrl { plugin_name, url },
+                    None => PluginExecutionOutcome::Failed {
+                        plugin_name,
+                        kind: PluginFailureKind::InvalidUrl(sanitize_error_preview(
+                            trimmed,
+                            MAX_ERROR_DETAIL_CHARS,
+                        )),
+                    },
+                }
+            }
         }
     }
 
@@ -379,6 +399,17 @@ impl ProcessPluginRunner {
         .await
         .map_err(|error| error.to_string())?
     }
+}
+
+/// Validates a URL returned by an `openUrl` plugin so only strictly well-formed `http://` and
+/// `https://` URLs with a valid non-empty host (and no control characters, embedded whitespace,
+/// backslashes, or abnormal authorities) ever cross the `crosspaste-plugin` boundary.
+pub fn validate_open_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    crosspaste_core::net::url_validity::is_valid_http_url(trimmed).then(|| trimmed.to_owned())
 }
 
 fn text_paste_item(text: String) -> PasteItem {
@@ -396,6 +427,13 @@ fn take_last_chars(text: &str, max_chars: usize) -> String {
     } else {
         text.chars().skip(total - max_chars).collect()
     }
+}
+
+fn sanitize_error_preview(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
 }
 
 #[cfg(test)]
