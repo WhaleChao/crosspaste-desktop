@@ -92,10 +92,9 @@ impl ControlSubsystem {
         }
         let mcp_bridge = Arc::new(
             AppMcpBridge::new(
+                paste.paste_service.clone(),
                 sync.paste_sender(storage),
                 storage.config_manager.clone(),
-                paste.open_graph_scheduler.clone(),
-                paste.clean_scheduler.drain_notifier(),
             )
             .with_protected_paths(mcp_protected_paths),
         );
@@ -135,7 +134,6 @@ impl ControlSubsystem {
             plugin_supervisor: plugin_supervisor.clone(),
             sync_manager: sync.sync_manager.clone(),
             sync_runtime_info_dao: storage.sync_runtime_info_dao.clone(),
-            user_data_path_provider: storage.user_data_path_provider.clone(),
             image_writer,
             image_transcode_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };

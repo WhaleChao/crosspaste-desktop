@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
+use crosspaste_app::clean::DelayedDeleteCoordinator;
 use crosspaste_app::cli::api::{
     CliCopyRequest, CliCopyResponse, CliDeviceAddRequest, CliDeviceAddResultDto, CliDeviceDto,
     CliMessageDto, CliPairInitiateRequest, CliPairSessionDto, CliPairSubmitRequest,
@@ -44,6 +45,7 @@ use crosspaste_app::pairing::session_store::PairingSessionStore;
 use crosspaste_app::pairing::{MAX_ACCEPTOR_PROOF_FAILURES, system_clock};
 use crosspaste_app::paste::image_handler::DesktopImageHandler;
 use crosspaste_app::paste::paste_release_service::PasteReleaseService;
+use crosspaste_app::paste::paste_service::PasteService;
 use crosspaste_app::paste::plugin::process_plugin::process_plugins_with_hooks;
 use crosspaste_app::platform_utils::platform;
 use crosspaste_app::plugin::{
@@ -466,7 +468,6 @@ impl CliTestPeer {
             plugin_supervisor,
             sync_manager: sync_manager.clone(),
             sync_runtime_info_dao: sync_runtime_dao,
-            user_data_path_provider: paths,
             image_writer,
             image_transcode_semaphore: Arc::new(Semaphore::new(1)),
         });
